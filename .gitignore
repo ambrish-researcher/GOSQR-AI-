@@ -1,0 +1,68 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Dependencies & Build Outputs
+node_modules/
+.next/
+out/
+dist/
+dist-ssr/
+build/
+
+# Python / Backend
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Environment & Secret Files (never commit)
+.env
+.env.*
+!.env.example
+frontend/.env*
+!frontend/.env.example
+backend/.env*
+!backend/.env.example
+*.local
+*serviceAccount*.json
+*credentials*.json
+
+# Local Operational Databases & Personal Test Data
+backend/data/gosqr_store.json
+backend/data/*.json
+
+# Editor & Agent Tooling
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+.agents/
+skills-lock.json
+frontend/AGENTS.md
+
+# Obsolete Legacy Root Vite/Webpack Prototype (superseded by frontend/)
+/src/
+/public/
+/index.html
+/package.json
+/package-lock.json
+/tsconfig.json
+/tsconfig.app.json
+/tsconfig.node.json
+/webpack.config.mjs
+/.oxlintrc.json
+/.env.example

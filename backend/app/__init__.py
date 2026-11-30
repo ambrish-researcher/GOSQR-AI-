@@ -1,0 +1,1 @@
+"""GOSQR AI backend package."""

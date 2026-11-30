@@ -1,0 +1,792 @@
+rules_version = '2';
+
+// ===============================================================
+// GOSQR AI — Cloud Firestore Security Rules (Project: grosqr-ai)
+// ===============================================================
+//
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: users/{uid}
+//   Fields:
+//     - uid: string (required, immutable, == uid, max 128)
+//     - email: string (required, valid email, max 254)
+//     - displayName: string (required, 1..100)
+//     - photoURL: string (optional, valid http/https URL, max 500)
+//     - defaultCompanyId: string (optional, 1..128)
+//     - createdAt: timestamp (required, immutable)
+//     - updatedAt: timestamp (required)
+//
+// Collection: companies/{companyId}
+//   Fields:
+//     - companyId: string (required, immutable, == companyId, max 128)
+//     - name: string (required, 1..150)
+//     - industry: string (required, 1..100)
+//     - size: string (required, in ['startup', 'mid_market', 'enterprise'])
+//     - locations: list<string> (optional, max 50 items)
+//     - onboardingStatus: string (required, in ['not_started', 'in_progress', 'completed'])
+//     - createdAt: timestamp (required, immutable)
+//     - updatedAt: timestamp (required)
+//
+// Subcollection: companies/{companyId}/memberships/{uid}
+//   Fields:
+//     - uid: string (required, immutable, == uid, max 128)
+//     - companyId: string (required, immutable, == companyId, max 128)
+//     - role: string (required, in ['viewer', 'analyst', 'dept_manager', 'finance_controller', 'operations_director', 'company_admin'])
+//     - status: string (required, in ['active', 'suspended'])
+//     - assignedDomains: list<string> (required, max 20 items)
+//     - createdAt: timestamp (required, immutable)
+//     - updatedAt: timestamp (required)
+//
+// Subcollections:
+//   - departments/{departmentId}, integrations/{integrationId}, simulation_runs/{runId}
+//   - security_policies/{policyId}
+//   - finance_records/{recordId}
+//   - access_events/{eventId}, verification_results/{verificationId}, audit_logs/{logId}
+//   - approvals/{approvalId}:
+//       approvalId, companyId, eventId, impactAnalysisId, domain, riskTier,
+//       actionSummary, requiredRoles, requiredApprovalsCount, approvedByUids,
+//       requestedByUid, approverUid (optional on create, == request.auth.uid on update),
+//       status, retryCount, maxRetries, executionIdempotencyKey, expiresAt,
+//       actionHistory, decisionComment (optional), createdAt, updatedAt
+//   - Operational & Intelligence Collections:
+//       data_sources, ingestion_jobs, documents, infrastructure_assets,
+//       datacenters, gpu_inventory, workloads, suppliers, purchase_orders,
+//       customers, service_commitments, dependencies, incidents,
+//       impact_assessments, recovery_plans, decisions, actions
+//     All require `companyId == companyId` and `createdAt` (immutable) + `updatedAt`.
+//
+// Collection: sharingAgreements/{agreementId}
+//   Fields:
+//     - agreementId: string (required)
+//     - providerCompanyId: string (required)
+//     - consumerCompanyId: string (required)
+//     - status: string (required, in ['proposed', 'active', 'suspended', 'revoked', 'expired'])
+//     - expiresAt: timestamp (optional)
+//
+// Subcollection: sharingAgreements/{agreementId}/snapshots/{snapshotId}
+//   Fields:
+//     - snapshotId, agreementId, providerCompanyId, consumerCompanyId, scope,
+//       sanitizedPayload, provenanceHash, observedAt, publishedAt
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------------------------------------------------------------
+    // Helper Functions
+    // ---------------------------------------------------------------
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function validStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function validOptionalStr(data, field, minLen, maxLen) {
+      return !(field in data) || validStr(data[field], minLen, maxLen);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+        url.size() <= 500 &&
+        (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    function validListSize(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    // Tenant Membership & RBAC Helpers
+    function membershipPath(companyId, uid) {
+      return /databases/$(database)/documents/companies/$(companyId)/memberships/$(uid);
+    }
+
+    function getMemberData(companyId) {
+      return get(membershipPath(companyId, request.auth.uid)).data;
+    }
+
+    function isActiveMember(companyId) {
+      return isSignedIn() &&
+        exists(membershipPath(companyId, request.auth.uid)) &&
+        getMemberData(companyId).status == 'active';
+    }
+
+    function hasRole(companyId, roleName) {
+      return isActiveMember(companyId) &&
+        getMemberData(companyId).role == roleName;
+    }
+
+    function hasAnyRole(companyId, allowedRoles) {
+      return isActiveMember(companyId) &&
+        getMemberData(companyId).role in allowedRoles;
+    }
+
+    function agreementPath(agreementId) {
+      return /databases/$(database)/documents/sharingAgreements/$(agreementId);
+    }
+
+    function getAgreement(agreementId) {
+      return get(agreementPath(agreementId)).data;
+    }
+
+    // ---------------------------------------------------------------
+    // Domain Validators
+    // ---------------------------------------------------------------
+
+    function isValidUser(data, uid) {
+      return hasRequiredFields(['uid', 'email', 'displayName', 'createdAt', 'updatedAt']) &&
+        hasOnlyAllowedFields([
+          'uid', 'email', 'displayName', 'photoURL',
+          'defaultCompanyId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid == uid &&
+        validStr(data.uid, 1, 128) &&
+        isValidEmail(data.email) &&
+        validStr(data.displayName, 1, 100) &&
+        (!('photoURL' in data) || isValidUrl(data.photoURL)) &&
+        validOptionalStr(data, 'defaultCompanyId', 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCompany(data, companyId) {
+      return hasRequiredFields([
+          'companyId', 'name', 'industry', 'size',
+          'onboardingStatus', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'companyId', 'name', 'industry', 'size',
+          'locations', 'onboardingStatus', 'createdAt', 'updatedAt'
+        ]) &&
+        data.companyId == companyId &&
+        validStr(data.name, 1, 150) &&
+        validStr(data.industry, 1, 100) &&
+        data.size in ['startup', 'mid_market', 'enterprise'] &&
+        (!('locations' in data) || validListSize(data.locations, 50)) &&
+        data.onboardingStatus in ['not_started', 'in_progress', 'completed'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMembership(data, companyId, memberUid) {
+      return hasRequiredFields([
+          'uid', 'companyId', 'role', 'status',
+          'assignedDomains', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'uid', 'companyId', 'role', 'status',
+          'assignedDomains', 'departmentId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid == memberUid &&
+        validStr(data.uid, 1, 128) &&
+        data.companyId == companyId &&
+        data.role in [
+          'viewer', 'analyst', 'dept_manager',
+          'finance_controller', 'operations_director', 'company_admin'
+        ] &&
+        data.status in ['active', 'suspended'] &&
+        validListSize(data.assignedDomains, 20) &&
+        validOptionalStr(data, 'departmentId', 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDepartment(data, companyId) {
+      return hasRequiredFields([
+          'companyId', 'departmentId', 'name', 'domain',
+          'healthScore', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'companyId', 'departmentId', 'name', 'domain', 'headUid',
+          'healthScore', 'status', 'permissions', 'createdAt', 'updatedAt'
+        ]) &&
+        data.companyId == companyId &&
+        validStr(data.departmentId, 1, 128) &&
+        validStr(data.name, 1, 120) &&
+        validStr(data.domain, 1, 64) &&
+        validOptionalStr(data, 'headUid', 1, 128) &&
+        data.healthScore is number && data.healthScore >= 0 && data.healthScore <= 100 &&
+        data.status in ['healthy', 'degraded', 'critical', 'inactive'] &&
+        (!('permissions' in data) || data.permissions is map) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidIntegration(data, companyId) {
+      return hasRequiredFields([
+          'companyId', 'integrationId', 'name', 'provider',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'companyId', 'integrationId', 'name', 'provider',
+          'status', 'scopes', 'endpointUrl', 'lastSyncAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.companyId == companyId &&
+        validStr(data.integrationId, 1, 128) &&
+        validStr(data.name, 1, 120) &&
+        validStr(data.provider, 1, 80) &&
+        data.status in ['connected', 'paused', 'error', 'disconnected'] &&
+        (!('scopes' in data) || validListSize(data.scopes, 50)) &&
+        (!('endpointUrl' in data) || isValidUrl(data.endpointUrl)) &&
+        (!('lastSyncAt' in data) || data.lastSyncAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSecurityPolicy(data, companyId) {
+      return hasRequiredFields([
+          'companyId', 'policyId', 'name', 'scope',
+          'leastPrivilegeStatus', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'companyId', 'policyId', 'name', 'scope', 'serviceAccount',
+          'leastPrivilegeStatus', 'status', 'allowedActions',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.companyId == companyId &&
+        validStr(data.policyId, 1, 128) &&
+        validStr(data.name, 1, 150) &&
+        validStr(data.scope, 1, 120) &&
+        validOptionalStr(data, 'serviceAccount', 1, 254) &&
+        data.leastPrivilegeStatus in ['compliant', 'over_privileged', 'violation'] &&
+        data.status in ['active', 'disabled', 'under_review'] &&
+        (!('allowedActions' in data) || validListSize(data.allowedActions, 100)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSimulationRun(data, companyId) {
+      return hasRequiredFields([
+          'companyId', 'runId', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'companyId', 'runId', 'status', 'scenarioName',
+          'crisisTriggers', 'baselineSnapshot', 'startedAt',
+          'completedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.companyId == companyId &&
+        validStr(data.runId, 1, 128) &&
+        data.status in ['idle', 'running', 'paused', 'completed', 'failed'] &&
+        validOptionalStr(data, 'scenarioName', 1, 200) &&
+        (!('crisisTriggers' in data) || validListSize(data.crisisTriggers, 50)) &&
+        (!('baselineSnapshot' in data) || data.baselineSnapshot is map) &&
+        (!('startedAt' in data) || data.startedAt is timestamp) &&
+        (!('completedAt' in data) || data.completedAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidApprovalCommon(data, companyId) {
+      return hasRequiredFields([
+          'approvalId', 'companyId', 'eventId', 'impactAnalysisId',
+          'domain', 'riskTier', 'actionSummary', 'requiredRoles',
+          'requiredApprovalsCount', 'approvedByUids', 'requestedByUid',
+          'status', 'retryCount', 'maxRetries', 'executionIdempotencyKey',
+          'expiresAt', 'actionHistory', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'approvalId', 'companyId', 'eventId', 'impactAnalysisId',
+          'domain', 'riskTier', 'actionSummary', 'requiredRoles',
+          'requiredApprovalsCount', 'approvedByUids', 'requestedByUid',
+          'approverUid', 'decisionComment', 'status', 'retryCount',
+          'maxRetries', 'executionIdempotencyKey', 'expiresAt',
+          'actionHistory', 'createdAt', 'updatedAt'
+        ]) &&
+        data.companyId == companyId &&
+        validStr(data.approvalId, 1, 128) &&
+        validStr(data.eventId, 1, 128) &&
+        validStr(data.impactAnalysisId, 1, 128) &&
+        validStr(data.domain, 1, 64) &&
+        data.riskTier in ['low', 'medium', 'high', 'critical'] &&
+        validStr(data.actionSummary, 1, 1000) &&
+        validListSize(data.requiredRoles, 10) &&
+        data.requiredApprovalsCount is int && data.requiredApprovalsCount >= 1 && data.requiredApprovalsCount <= 10 &&
+        validListSize(data.approvedByUids, 10) &&
+        validStr(data.requestedByUid, 1, 128) &&
+        validOptionalStr(data, 'approverUid', 1, 128) &&
+        validOptionalStr(data, 'decisionComment', 0, 1000) &&
+        data.status in [
+          'draft', 'pending_approval', 'approved', 'rejected',
+          'cancelled', 'expired', 'executing', 'execution_failed',
+          'executed', 'verified'
+        ] &&
+        data.retryCount is int && data.retryCount >= 0 && data.retryCount <= 20 &&
+        data.maxRetries is int && data.maxRetries >= 0 && data.maxRetries <= 20 &&
+        validStr(data.executionIdempotencyKey, 1, 128) &&
+        data.expiresAt is timestamp &&
+        validListSize(data.actionHistory, 100) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidApprovalCreate(data, companyId) {
+      return isValidApprovalCommon(data, companyId) &&
+        data.requestedByUid == request.auth.uid &&
+        data.status in ['draft', 'pending_approval'] &&
+        data.approvedByUids.size() == 0 &&
+        data.retryCount == 0;
+    }
+
+    function isValidApprovalTransition(prevStatus, nextStatus) {
+      return (prevStatus == 'draft' && nextStatus in ['pending_approval', 'cancelled']) ||
+        (prevStatus == 'pending_approval' && nextStatus in ['pending_approval', 'approved', 'rejected', 'cancelled', 'expired']) ||
+        (prevStatus == 'approved' && nextStatus in ['executing', 'cancelled']) ||
+        (prevStatus == 'executing' && nextStatus in ['executed', 'execution_failed']) ||
+        (prevStatus == 'execution_failed' && nextStatus == 'executing') ||
+        (prevStatus == 'executed' && nextStatus == 'verified');
+    }
+
+    function isValidApprovalUpdate(newData, oldData, companyId) {
+      return isValidApprovalCommon(newData, companyId) &&
+        areImmutableFieldsUnchanged([
+          'approvalId', 'companyId', 'eventId', 'impactAnalysisId',
+          'riskTier', 'requestedByUid', 'executionIdempotencyKey', 'createdAt'
+        ]) &&
+        ('approverUid' in newData) &&
+        newData.approverUid == request.auth.uid &&
+        // Prevent self-approval on high/critical risk actions
+        (!(oldData.riskTier in ['high', 'critical']) ||
+          request.auth.uid != oldData.requestedByUid) &&
+        isValidApprovalTransition(oldData.status, newData.status);
+    }
+
+    function isValidAuditLog(data, companyId) {
+      return hasRequiredFields([
+          'companyId', 'logId', 'actorUid', 'action',
+          'resourceType', 'timestamp'
+        ]) &&
+        hasOnlyAllowedFields([
+          'companyId', 'logId', 'actorUid', 'actorRole', 'action',
+          'resourceType', 'resourceId', 'outcome', 'details', 'timestamp'
+        ]) &&
+        data.companyId == companyId &&
+        validStr(data.logId, 1, 128) &&
+        validStr(data.actorUid, 1, 128) &&
+        validOptionalStr(data, 'actorRole', 1, 64) &&
+        validStr(data.action, 1, 150) &&
+        validStr(data.resourceType, 1, 100) &&
+        validOptionalStr(data, 'resourceId', 1, 128) &&
+        (!('outcome' in data) || data.outcome in ['allowed', 'denied', 'error']) &&
+        (!('details' in data) || data.details is map) &&
+        data.timestamp is timestamp;
+    }
+
+    function isValidFinanceRecord(data, companyId) {
+      return hasRequiredFields([
+          'companyId', 'recordId', 'category', 'amount',
+          'currency', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'companyId', 'recordId', 'category', 'amount', 'currency',
+          'departmentId', 'burnRate', 'slaPenaltyExposure',
+          'period', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.companyId == companyId &&
+        validStr(data.recordId, 1, 128) &&
+        validStr(data.category, 1, 100) &&
+        data.amount is number &&
+        validStr(data.currency, 3, 10) &&
+        validOptionalStr(data, 'departmentId', 1, 128) &&
+        (!('burnRate' in data) || data.burnRate is number) &&
+        (!('slaPenaltyExposure' in data) || (data.slaPenaltyExposure is number && data.slaPenaltyExposure >= 0)) &&
+        validOptionalStr(data, 'period', 1, 64) &&
+        validOptionalStr(data, 'notes', 0, 1000) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAccessEvent(data, companyId) {
+      return hasRequiredFields([
+          'companyId', 'eventId', 'actorId', 'resource',
+          'authorized', 'timestamp'
+        ]) &&
+        hasOnlyAllowedFields([
+          'companyId', 'eventId', 'actorId', 'resource', 'action',
+          'authorized', 'severity', 'sourceIp', 'details', 'timestamp'
+        ]) &&
+        data.companyId == companyId &&
+        validStr(data.eventId, 1, 128) &&
+        validStr(data.actorId, 1, 128) &&
+        validStr(data.resource, 1, 256) &&
+        validOptionalStr(data, 'action', 1, 100) &&
+        data.authorized is bool &&
+        (!('severity' in data) || data.severity in ['low', 'medium', 'high', 'critical']) &&
+        validOptionalStr(data, 'sourceIp', 1, 64) &&
+        (!('details' in data) || data.details is map) &&
+        data.timestamp is timestamp;
+    }
+
+    function isValidVerificationResult(data, companyId) {
+      return hasRequiredFields([
+          'companyId', 'verificationId', 'approvalId', 'passed',
+          'verifiedAt', 'createdAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'companyId', 'verificationId', 'approvalId', 'runId',
+          'passed', 'beforeState', 'afterState', 'discrepancies',
+          'summary', 'verifiedBy', 'verifiedAt', 'createdAt'
+        ]) &&
+        data.companyId == companyId &&
+        validStr(data.verificationId, 1, 128) &&
+        validStr(data.approvalId, 1, 128) &&
+        validOptionalStr(data, 'runId', 1, 128) &&
+        data.passed is bool &&
+        (!('beforeState' in data) || data.beforeState is map) &&
+        (!('afterState' in data) || data.afterState is map) &&
+        (!('discrepancies' in data) || validListSize(data.discrepancies, 100)) &&
+        validOptionalStr(data, 'summary', 0, 2000) &&
+        validOptionalStr(data, 'verifiedBy', 1, 128) &&
+        data.verifiedAt is timestamp &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidWorkload(data, companyId) {
+      return hasRequiredFields([
+          'companyId', 'workloadId', 'name', 'priority',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'companyId', 'workloadId', 'name', 'type', 'priority',
+          'status', 'gpuCount', 'datacenterId', 'customerId',
+          'deadlineAt', 'metadata', 'createdAt', 'updatedAt'
+        ]) &&
+        data.companyId == companyId &&
+        validStr(data.workloadId, 1, 128) &&
+        validStr(data.name, 1, 200) &&
+        validOptionalStr(data, 'type', 1, 64) &&
+        data.priority in ['low', 'medium', 'high', 'critical'] &&
+        data.status in ['queued', 'running', 'paused', 'degraded', 'completed', 'failed'] &&
+        (!('gpuCount' in data) || (data.gpuCount is int && data.gpuCount >= 0)) &&
+        validOptionalStr(data, 'datacenterId', 1, 128) &&
+        validOptionalStr(data, 'customerId', 1, 128) &&
+        (!('deadlineAt' in data) || data.deadlineAt is timestamp) &&
+        (!('metadata' in data) || data.metadata is map) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidIncident(data, companyId) {
+      return hasRequiredFields([
+          'companyId', 'incidentId', 'title', 'severity',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'companyId', 'incidentId', 'title', 'description', 'domain',
+          'severity', 'status', 'affectedEntityIds', 'sourceEventId',
+          'resolvedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.companyId == companyId &&
+        validStr(data.incidentId, 1, 128) &&
+        validStr(data.title, 1, 250) &&
+        validOptionalStr(data, 'description', 0, 4000) &&
+        validOptionalStr(data, 'domain', 1, 64) &&
+        data.severity in ['low', 'medium', 'high', 'critical'] &&
+        data.status in ['open', 'investigating', 'mitigating', 'resolved', 'closed'] &&
+        (!('affectedEntityIds' in data) || validListSize(data.affectedEntityIds, 100)) &&
+        validOptionalStr(data, 'sourceEventId', 1, 128) &&
+        (!('resolvedAt' in data) || data.resolvedAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDependency(data, companyId) {
+      return hasRequiredFields([
+          'companyId', 'edgeId', 'source_type', 'source_id',
+          'relation', 'target_type', 'target_id', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'companyId', 'edgeId', 'source_type', 'source_id',
+          'relation', 'target_type', 'target_id', 'weight',
+          'criticality', 'createdAt', 'updatedAt'
+        ]) &&
+        data.companyId == companyId &&
+        validStr(data.edgeId, 1, 128) &&
+        validStr(data.source_type, 1, 64) &&
+        validStr(data.source_id, 1, 128) &&
+        validStr(data.relation, 1, 64) &&
+        validStr(data.target_type, 1, 64) &&
+        validStr(data.target_id, 1, 128) &&
+        (!('weight' in data) || data.weight is number) &&
+        (!('criticality' in data) || data.criticality in ['low', 'medium', 'high', 'critical']) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Shared validator for structured tenant operational/intelligence records
+    function isValidTenantEntity(data, companyId) {
+      return hasRequiredFields(['companyId', 'createdAt', 'updatedAt']) &&
+        data.companyId == companyId &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.keys().size() <= 40 &&
+        validOptionalStr(data, 'name', 1, 200) &&
+        validOptionalStr(data, 'title', 1, 250) &&
+        validOptionalStr(data, 'status', 1, 64) &&
+        validOptionalStr(data, 'description', 0, 4000) &&
+        validOptionalStr(data, 'summary', 0, 4000) &&
+        (!('tags' in data) || validListSize(data.tags, 50)) &&
+        (!('items' in data) || validListSize(data.items, 100));
+    }
+
+    // ---------------------------------------------------------------
+    // 1. User Profiles
+    // ---------------------------------------------------------------
+
+    match /users/{uid} {
+      allow read: if isOwner(uid);
+      allow create: if isOwner(uid) && isValidUser(request.resource.data, uid);
+      allow update: if isOwner(uid) &&
+        isValidUser(request.resource.data, uid) &&
+        areImmutableFieldsUnchanged(['uid', 'createdAt']);
+      allow delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // 2. Company Tenant Root & Subcollections
+    // ---------------------------------------------------------------
+
+    match /companies/{companyId} {
+      allow read: if isActiveMember(companyId);
+      allow create, delete: if false; // Provisioned via server Admin SDK
+      allow update: if hasRole(companyId, 'company_admin') &&
+        isValidCompany(request.resource.data, companyId) &&
+        areImmutableFieldsUnchanged(['companyId', 'createdAt']);
+
+      // Memberships: writable only by company_admin (or server Admin SDK)
+      match /memberships/{uid} {
+        allow read: if isActiveMember(companyId);
+        allow create: if hasRole(companyId, 'company_admin') &&
+          isValidMembership(request.resource.data, companyId, uid);
+        allow update: if hasRole(companyId, 'company_admin') &&
+          isValidMembership(request.resource.data, companyId, uid) &&
+          areImmutableFieldsUnchanged(['uid', 'companyId', 'createdAt']);
+        allow delete: if hasRole(companyId, 'company_admin') &&
+          uid != request.auth.uid;
+      }
+
+      // Security Policies: writable only by company_admin (or server Admin SDK)
+      match /security_policies/{policyId} {
+        allow read: if isActiveMember(companyId);
+        allow create: if hasRole(companyId, 'company_admin') &&
+          isValidSecurityPolicy(request.resource.data, companyId);
+        allow update: if hasRole(companyId, 'company_admin') &&
+          isValidSecurityPolicy(request.resource.data, companyId) &&
+          areImmutableFieldsUnchanged(['companyId', 'policyId', 'createdAt']);
+        allow delete: if hasRole(companyId, 'company_admin');
+      }
+
+      // Departments, Integrations, Simulation Runs: writable by company_admin or operations_director
+      match /departments/{departmentId} {
+        allow read: if isActiveMember(companyId);
+        allow create: if hasAnyRole(companyId, ['company_admin', 'operations_director']) &&
+          isValidDepartment(request.resource.data, companyId);
+        allow update: if hasAnyRole(companyId, ['company_admin', 'operations_director']) &&
+          isValidDepartment(request.resource.data, companyId) &&
+          areImmutableFieldsUnchanged(['companyId', 'departmentId', 'createdAt']);
+        allow delete: if hasAnyRole(companyId, ['company_admin', 'operations_director']);
+      }
+
+      match /integrations/{integrationId} {
+        allow read: if isActiveMember(companyId);
+        allow create: if hasAnyRole(companyId, ['company_admin', 'operations_director']) &&
+          isValidIntegration(request.resource.data, companyId);
+        allow update: if hasAnyRole(companyId, ['company_admin', 'operations_director']) &&
+          isValidIntegration(request.resource.data, companyId) &&
+          areImmutableFieldsUnchanged(['companyId', 'integrationId', 'createdAt']);
+        allow delete: if hasAnyRole(companyId, ['company_admin', 'operations_director']);
+      }
+
+      match /simulation_runs/{runId} {
+        allow read: if isActiveMember(companyId);
+        allow create: if hasAnyRole(companyId, ['company_admin', 'operations_director']) &&
+          isValidSimulationRun(request.resource.data, companyId);
+        allow update: if hasAnyRole(companyId, ['company_admin', 'operations_director']) &&
+          isValidSimulationRun(request.resource.data, companyId) &&
+          areImmutableFieldsUnchanged(['companyId', 'runId', 'createdAt']);
+        allow delete: if hasAnyRole(companyId, ['company_admin', 'operations_director']);
+      }
+
+      // Approvals: role-gated status updates, approverUid == request.auth.uid, no self-approval on high/critical
+      match /approvals/{approvalId} {
+        allow read: if isActiveMember(companyId);
+        allow create: if hasAnyRole(companyId, [
+            'analyst', 'dept_manager', 'finance_controller',
+            'operations_director', 'company_admin'
+          ]) &&
+          isValidApprovalCreate(request.resource.data, companyId);
+        allow update: if hasAnyRole(companyId, [
+            'dept_manager', 'finance_controller',
+            'operations_director', 'company_admin'
+          ]) &&
+          isValidApprovalUpdate(request.resource.data, resource.data, companyId);
+        allow delete: if false;
+      }
+
+      // Audit Logs: immutable append-only (no update/delete)
+      match /audit_logs/{logId} {
+        allow read: if isActiveMember(companyId);
+        allow create: if isActiveMember(companyId) &&
+          isValidAuditLog(request.resource.data, companyId) &&
+          request.resource.data.actorUid == request.auth.uid;
+        allow update, delete: if false;
+      }
+
+      // Finance Records: writable by finance_controller, operations_director, company_admin
+      match /finance_records/{recordId} {
+        allow read: if isActiveMember(companyId);
+        allow create: if hasAnyRole(companyId, ['company_admin', 'finance_controller', 'operations_director']) &&
+          isValidFinanceRecord(request.resource.data, companyId);
+        allow update: if hasAnyRole(companyId, ['company_admin', 'finance_controller', 'operations_director']) &&
+          isValidFinanceRecord(request.resource.data, companyId) &&
+          areImmutableFieldsUnchanged(['companyId', 'recordId', 'createdAt']);
+        allow delete: if hasAnyRole(companyId, ['company_admin', 'finance_controller']);
+      }
+
+      // Access Events & Verification Results: immutable after creation
+      match /access_events/{eventId} {
+        allow read: if isActiveMember(companyId);
+        allow create: if hasAnyRole(companyId, ['company_admin', 'operations_director']) &&
+          isValidAccessEvent(request.resource.data, companyId);
+        allow update, delete: if false;
+      }
+
+      match /verification_results/{verificationId} {
+        allow read: if isActiveMember(companyId);
+        allow create: if hasAnyRole(companyId, ['company_admin', 'operations_director']) &&
+          isValidVerificationResult(request.resource.data, companyId);
+        allow update, delete: if false;
+      }
+
+      // Workloads, Incidents, Dependencies (indexed domain collections)
+      match /workloads/{workloadId} {
+        allow read: if isActiveMember(companyId);
+        allow create: if hasAnyRole(companyId, ['company_admin', 'operations_director', 'dept_manager', 'analyst']) &&
+          isValidWorkload(request.resource.data, companyId);
+        allow update: if hasAnyRole(companyId, ['company_admin', 'operations_director', 'dept_manager', 'analyst']) &&
+          isValidWorkload(request.resource.data, companyId) &&
+          areImmutableFieldsUnchanged(['companyId', 'workloadId', 'createdAt']);
+        allow delete: if hasAnyRole(companyId, ['company_admin', 'operations_director']);
+      }
+
+      match /incidents/{incidentId} {
+        allow read: if isActiveMember(companyId);
+        allow create: if hasAnyRole(companyId, ['company_admin', 'operations_director', 'dept_manager', 'analyst']) &&
+          isValidIncident(request.resource.data, companyId);
+        allow update: if hasAnyRole(companyId, ['company_admin', 'operations_director', 'dept_manager', 'analyst']) &&
+          isValidIncident(request.resource.data, companyId) &&
+          areImmutableFieldsUnchanged(['companyId', 'incidentId', 'createdAt']);
+        allow delete: if hasAnyRole(companyId, ['company_admin', 'operations_director']);
+      }
+
+      match /dependencies/{edgeId} {
+        allow read: if isActiveMember(companyId);
+        allow create: if hasAnyRole(companyId, ['company_admin', 'operations_director', 'dept_manager', 'analyst']) &&
+          isValidDependency(request.resource.data, companyId);
+        allow update: if hasAnyRole(companyId, ['company_admin', 'operations_director', 'dept_manager', 'analyst']) &&
+          isValidDependency(request.resource.data, companyId) &&
+          areImmutableFieldsUnchanged(['companyId', 'edgeId', 'createdAt']);
+        allow delete: if hasAnyRole(companyId, ['company_admin', 'operations_director']);
+      }
+
+      // Remaining Tenant Operational & Intelligence Subcollections
+      match /{subcollection}/{docId} {
+        allow read: if subcollection in [
+            'data_sources', 'ingestion_jobs', 'documents',
+            'infrastructure_assets', 'datacenters', 'gpu_inventory',
+            'suppliers', 'purchase_orders', 'customers',
+            'service_commitments', 'impact_assessments',
+            'recovery_plans', 'decisions', 'actions'
+          ] &&
+          isActiveMember(companyId);
+
+        allow create: if subcollection in [
+            'data_sources', 'ingestion_jobs', 'documents',
+            'infrastructure_assets', 'datacenters', 'gpu_inventory',
+            'suppliers', 'purchase_orders', 'customers',
+            'service_commitments', 'impact_assessments',
+            'recovery_plans', 'decisions', 'actions'
+          ] &&
+          hasAnyRole(companyId, ['company_admin', 'operations_director', 'dept_manager', 'analyst']) &&
+          isValidTenantEntity(request.resource.data, companyId);
+
+        allow update: if subcollection in [
+            'data_sources', 'ingestion_jobs', 'documents',
+            'infrastructure_assets', 'datacenters', 'gpu_inventory',
+            'suppliers', 'purchase_orders', 'customers',
+            'service_commitments', 'impact_assessments',
+            'recovery_plans', 'decisions', 'actions'
+          ] &&
+          hasAnyRole(companyId, ['company_admin', 'operations_director', 'dept_manager', 'analyst']) &&
+          isValidTenantEntity(request.resource.data, companyId) &&
+          areImmutableFieldsUnchanged(['companyId', 'createdAt']);
+
+        allow delete: if subcollection in [
+            'data_sources', 'ingestion_jobs', 'documents',
+            'infrastructure_assets', 'datacenters', 'gpu_inventory',
+            'suppliers', 'purchase_orders', 'customers',
+            'service_commitments', 'impact_assessments',
+            'recovery_plans', 'decisions', 'actions'
+          ] &&
+          hasAnyRole(companyId, ['company_admin', 'operations_director']);
+      }
+    }
+
+    // ---------------------------------------------------------------
+    // 3. Cross-Company Intelligence Sharing
+    // ---------------------------------------------------------------
+
+    match /sharingAgreements/{agreementId} {
+      allow read: if isSignedIn() &&
+        resource.data.status == 'active' &&
+        (!('expiresAt' in resource.data) || request.time < resource.data.expiresAt) &&
+        (isActiveMember(resource.data.providerCompanyId) ||
+         isActiveMember(resource.data.consumerCompanyId));
+      allow create, update, delete: if false; // Managed via server Admin SDK
+
+      match /snapshots/{snapshotId} {
+        allow read: if isSignedIn() &&
+          exists(agreementPath(agreementId)) &&
+          getAgreement(agreementId).status == 'active' &&
+          (!('expiresAt' in getAgreement(agreementId)) || request.time < getAgreement(agreementId).expiresAt) &&
+          (isActiveMember(getAgreement(agreementId).providerCompanyId) ||
+           isActiveMember(getAgreement(agreementId).consumerCompanyId));
+        allow create, update, delete: if false; // Published via server Admin SDK
+      }
+    }
+
+    // ---------------------------------------------------------------
+    // 4. Default Deny Fallback
+    // ---------------------------------------------------------------
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
