@@ -1,6 +1,8 @@
 # GOSQR AI — Enterprise Decision Intelligence & Autonomous Operations Platform
 
 > **Built for the Firebase Hybrid AI Hackathon**  
+> **Demo video:** [Watch GOSQR AI on YouTube](https://youtu.be/GKSPXJE4tHs)
+
 > **Important Disclosure:** The **Nexus Technologies** workspace uses synthetic demo telemetry and deterministic simulator state. Recovery actions modify simulated enterprise resources inside the GOSQR AI backend simulator, not real-world production infrastructure. External enterprise connectors are architecture-ready stubs marked `not_configured` until real credentials and endpoints are supplied.
 
 ---
@@ -60,7 +62,7 @@ GOSQR AI/
 │   │       ├── dependency_engine.py           # NetworkX stored-edge blast-radius traversal
 │   │       ├── ingestion.py                   # CSV upload validation & duplicate detection
 │   │       ├── intelligence_engine.py         # Deterministic investigation & recovery planning
-│   │       ├── monitoring_engine.py           # Threshold, Z-score & cross-metric discovery
+│   │       ├── monitoring_engine.py            # Threshold, Z-score & cross-metric discovery
 │   │       ├── problem_intake_engine.py       # Manual enterprise problem intake
 │   │       ├── seed_nexus.py                  # Nexus Technologies synthetic baseline seeder
 │   │       ├── simulation_engine.py           # Deterministic crisis & workload recovery simulator
@@ -167,6 +169,8 @@ npx next build --webpack
 ---
 
 ## 7. Demo Workflow
+
+[**Watch the full GOSQR AI demo on YouTube**](https://youtu.be/GKSPXJE4tHs)
 
 1. **Authenticate or Enter Demo Mode:** Sign in via Firebase Authentication (or click *Development / Demo Mode* -> *Nexus Technologies* for local evaluation).
 2. **Autonomous Monitoring:** Open **Monitoring**, select **Mode: Synthetic Live**, and click **Process Next Telemetry Event** (or toggle **Auto-Stream**). Normal fluctuations evaluate as `NORMAL`; cross-metric drift (e.g., nominal GPU utilization with degraded completion hours and queue latency) automatically creates a `SUSPECTED_PROBLEM` incident.
